@@ -81,6 +81,7 @@
 ### 5. 文件发送设置
 
 *   **`separateMediaSend`**: 是否将推文媒体独立发送。默认 `false`。开启后，文本和截图先作为主消息发送，推文图片、GIF 和视频会作为后续消息逐条发送。
+*   **`mediaForwardThreshold`**: 媒体合并转发阈值（仅 OneBot 平台生效，手动解析与订阅推送共用）。默认 `0`（关闭）。设为大于 `0` 的整数（如 `2`）时，当推文提取到的媒体数量超过该值（如 3 张及以上），正文与截图仍直接发送，仅将多张媒体打包为一条合并转发消息发送。
 *   **`imageTransferMode`**: 图片传递方式。默认 `buffer`。
 *   **`videoTransferMode`**: 视频传递方式。默认 `buffer`。
 
@@ -160,6 +161,7 @@
 
 ## 更新日志
 
+*   **v2.1.4**: 新增 `mediaForwardThreshold` 媒体合并转发阈值（仅 OneBot 生效，手动解析与订阅推送共用）。当提取到的媒体数量超过设定阈值时，正文与截图仍直接发送，仅将多张媒体打包为一条合并转发消息发送。
 *   **v2.1.3**: 为 API 模式新增三级自动回退（首选 API → 备用 API `fxtwitter` ↔ `vxtwitter` → 浏览器模式携带 Cookie 抓取），解决 `fxtwitter` 间歇性返回 `404 NOT_FOUND` 导致推文解析失败的问题；修复浏览器模式 `page.evaluate` 在启用 `keepNames` 编译时可能触发 `__name is not defined` 的错误。
 *   **v2.1.2**: 原文与目标语言相同时自动跳过 Google 翻译和 ChatLuna 翻译，避免重复翻译和额外请求。
 *   **v2.1.1**: 修复部分 ChatLuna 模型返回的换行转义字符和数字型 HTML 实体被原样发送的问题。

@@ -44,6 +44,7 @@ interface BaseConfig {
   useForward: boolean
   silentParsing: boolean
   separateMediaSend: boolean
+  mediaForwardThreshold: number
   tweetFetchMode: FetchMode
   mediaFetchMode: FetchMode
   apiProvider: ApiProvider
@@ -214,6 +215,7 @@ export const Config: Schema<Config> = Schema.intersect([
 
   Schema.object({
     separateMediaSend: Schema.boolean().description('是否将推文媒体独立发送。开启后文本和截图先发送，图片、GIF 和视频会作为后续消息发送。').default(false),
+    mediaForwardThreshold: Schema.number().min(0).step(1).description('媒体合并转发阈值（仅 OneBot 平台生效，手动解析与订阅推送共用）。设为 0 表示关闭；设为大于 0 的整数（如 2）时，当提取到的媒体数量超过该值，正文和截图仍直接发送，仅将所有媒体打包为一条合并转发消息发送。').default(0),
     imageTransferMode: fileTransferSchema.description('图片传递方式。buffer 由 Koishi 下载后发送；url 直接发送远程地址；base64 内联发送；file 下载为本地文件后发送。').default('buffer'),
     videoTransferMode: fileTransferSchema.description('视频传递方式。buffer 由 Koishi 下载后发送；url 直接发送远程地址；base64 内联发送；file 下载为本地文件后发送。').default('buffer'),
     gifMode: Schema.union([
@@ -1281,16 +1283,18 @@ export function apply(ctx: Context, config: Config) {
         }
       }
 
-      if (screenshotElement) mediaParts.push(screenshotElement)
-
+      const extractedMedia: h[] = []
       if (options.sendMedia && tweetData.media.length > 0) {
         log(`发现 ${tweetData.media.length} 个媒体文件, 准备处理.`)
         for (const [index, media] of tweetData.media.entries()) {
           log(`正在处理媒体文件 ${index + 1}/${tweetData.media.length} (${media.type}) from ${media.url}`)
           const element = await createMediaElement(media, log)
-          if (element) mediaParts.push(element)
+          if (element) extractedMedia.push(element)
         }
       }
+
+      if (screenshotElement) mediaParts.push(screenshotElement)
+      mediaParts.push(...extractedMedia)
 
       const hasText = textParts.length > 0
       const hasMedia = mediaParts.length > 0
@@ -1300,6 +1304,24 @@ export function apply(ctx: Context, config: Config) {
       }
 
       log('内容组装完毕, 准备发送.')
+      const mediaForwardThreshold = Math.max(0, Number(config.mediaForwardThreshold) || 0)
+      const shouldForwardMediaOnly = options.platform === 'onebot'
+        && mediaForwardThreshold > 0
+        && extractedMedia.length > mediaForwardThreshold
+        && (!options.useForward || config.separateMediaSend)
+
+      if (shouldForwardMediaOnly) {
+        log(`提取到 ${extractedMedia.length} 个媒体，超过合并转发阈值 (${mediaForwardThreshold})，正文与截图直接发送，多张媒体打包合并转发。`)
+        const mainParts: (string | h)[] = [textParts.join('\n'), screenshotElement].filter(Boolean)
+        const main = options.useForward && options.platform === 'onebot' && mainParts.length
+          ? h('figure', {}, mainParts)
+          : mainParts.join('\n\n') || undefined
+        return {
+          main,
+          media: [h('figure', {}, extractedMedia.map(item => h('message', {}, item)))],
+        }
+      }
+
       if (config.separateMediaSend) {
         const mainParts: (string | h)[] = [textParts.join('\n'), screenshotElement].filter(Boolean)
         const main = options.useForward && options.platform === 'onebot' && mainParts.length
@@ -1307,7 +1329,7 @@ export function apply(ctx: Context, config: Config) {
           : mainParts.join('\n\n') || undefined
         return {
           main,
-          media: mediaParts.filter(part => part !== screenshotElement),
+          media: extractedMedia,
         }
       }
 
