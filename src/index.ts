@@ -207,9 +207,9 @@ export const Config: Schema<Config> = Schema.intersect([
   }).description('翻译设置'),
 
   Schema.object({
-    apiProvider: apiProviderSchema.description('API 来源。vxtwitter 兼容性好；fxtwitter 对长文 Note Tweet 的正文支持更完整。').default('vxtwitter'),
-    tweetFetchMode: fetchModeSchema.description('推文文本获取方式。API 使用所选 API 来源；浏览器读取 X 页面上可见文本。').default('api'),
-    mediaFetchMode: fetchModeSchema.description('媒体获取方式。API 使用所选 API 来源；浏览器从 X 页面与网络响应中提取媒体资源。').default('api'),
+    apiProvider: apiProviderSchema.description('首选 API 来源。vxtwitter 兼容性好；fxtwitter 对长文 Note Tweet 的正文支持更完整。首选 API 失败时会自动回退到另一个 API，两者均失败时回退到浏览器模式。').default('vxtwitter'),
+    tweetFetchMode: fetchModeSchema.description('推文文本获取方式。API 使用所选 API 来源（失败时自动回退备用 API 与浏览器）；浏览器读取 X 页面上可见文本。').default('api'),
+    mediaFetchMode: fetchModeSchema.description('媒体获取方式。API 使用所选 API 来源（失败时自动回退备用 API 与浏览器）；浏览器从 X 页面与网络响应中提取媒体资源。').default('api'),
   }).description('获取方式设置'),
 
   Schema.object({
@@ -635,38 +635,83 @@ async function getTweetScreenshot(puppeteer: Puppeteer, url: string, cookie?: st
   }
 }
 
-async function getTweetDataByApi(ctx: Context, tweetUrl: string, useOriginal: boolean, provider: ApiProvider, log?: (message: string) => void): Promise<TweetData> {
+function getAlternateApiProvider(provider: ApiProvider): ApiProvider {
+  return provider === 'fxtwitter' ? 'vxtwitter' : 'fxtwitter'
+}
+
+function hasTweetContent(data: TweetData | null | undefined): boolean {
+  if (!data) return false
+  return Boolean(data.text?.trim() || data.media.length > 0)
+}
+
+function hasAnyTweetMetadata(data: TweetData | null | undefined): boolean {
+  if (!data) return false
+  return Boolean(hasTweetContent(data) || data.userScreenName?.trim() || data.author?.trim())
+}
+
+function formatErrorSummary(error: unknown): string {
+  if (!error) return '未知错误'
+  const err = error as any
+  const status = err?.response?.status
+  const apiMessage = err?.response?.data?.message || err?.response?.data?.error
+  const message = err instanceof Error ? err.message : String(error)
+  if (status && apiMessage && !message.includes(String(status))) {
+    return `${status} ${apiMessage}`
+  }
+  if (status && !message.includes(String(status))) {
+    return `${status} ${message}`
+  }
+  return message
+}
+
+async function getTweetDataByApi(ctx: Context, tweetUrl: string, useOriginal: boolean, provider: ApiProvider, log?: (message: string, isWarning?: boolean) => void): Promise<TweetData> {
   const apiUrl = buildTweetApiUrl(tweetUrl, provider === 'fxtwitter' ? 'api.fxtwitter.com' : 'api.vxtwitter.com')
   log?.(`使用 ${provider} API 进行解析: ${apiUrl}`)
   const http = ctx.http.extend({ headers: { 'User-Agent': 'Koishi-Twitter-Fetcher' } })
-  const apiResponse = parseJsonResponse(await http.get(apiUrl, { responseType: 'text' }))
+  const apiResponse = parseJsonResponse(await http.get(apiUrl, { responseType: 'text', timeout: 15000 }))
   log?.(`成功接收到 ${provider} API 的响应.`)
 
   if (provider === 'fxtwitter') {
+    if (apiResponse?.code && Number(apiResponse.code) !== 200) {
+      throw new Error(`fxtwitter API 返回错误 (${apiResponse.code}): ${apiResponse.message || 'Unknown error'}`)
+    }
+    if (apiResponse?.tweet === null) {
+      throw new Error(`fxtwitter API 未找到推文: ${apiResponse.message || 'NOT_FOUND'}`)
+    }
     const tweet = apiResponse.tweet || apiResponse.data?.tweet || apiResponse.data || apiResponse || {}
     const media: TweetMedia[] = []
-    const mediaItems = tweet.media?.all || tweet.media?.photos || (Array.isArray(tweet.media) ? tweet.media : [])
+    const mediaItems = tweet.media?.all || tweet.media?.photos || tweet.media?.videos || (Array.isArray(tweet.media) ? tweet.media : [])
     for (const item of mediaItems) {
-      let mediaUrl = item.url
+      let mediaUrl = item?.url
+      if (!mediaUrl) continue
       const type = item.type === 'photo' ? 'image' : inferMediaType(mediaUrl, item.type)
       if (type === 'image') mediaUrl = normalizeTwitterImageUrl(mediaUrl, useOriginal)
       media.push({ url: mediaUrl, type })
     }
     const text = String(tweet.text || tweet.raw_text?.text || '')
     const userScreenName = tweet.author?.screen_name || tweet.user_screen_name || tweet.user?.screen_name
-    log?.(`fxtwitter 解析结果: text=${text ? 'yes' : 'no'}, media=${media.length}`)
-    return {
+    const result: TweetData = {
       userScreenName,
       author: tweet.author?.name,
       text,
       language: String(tweet.lang || tweet.language || '').trim() || undefined,
       media,
     }
+    if (!hasAnyTweetMetadata(result)) {
+      throw new Error('fxtwitter API 返回了空的推文数据.')
+    }
+    log?.(`fxtwitter 解析结果: text=${text ? 'yes' : 'no'}, media=${media.length}`)
+    return result
+  }
+
+  if (apiResponse?.error) {
+    throw new Error(`vxtwitter API 返回错误: ${apiResponse.error}`)
   }
 
   const media: TweetMedia[] = []
   for (const item of apiResponse.media_extended || []) {
-    let mediaUrl = item.url
+    let mediaUrl = item?.url
+    if (!mediaUrl) continue
     if (item.type === 'image' && useOriginal) {
       mediaUrl = mediaUrl.replace(/(\.\w+)$/, '$1:orig')
       mediaUrl = normalizeTwitterImageUrl(mediaUrl, true)
@@ -674,12 +719,55 @@ async function getTweetDataByApi(ctx: Context, tweetUrl: string, useOriginal: bo
     media.push({ url: mediaUrl, type: item.type === 'image' ? 'image' : inferMediaType(mediaUrl, item.type) })
   }
 
-  return {
+  const result: TweetData = {
     userScreenName: apiResponse.user_screen_name,
+    author: apiResponse.user_name,
     text: apiResponse.text || '',
     language: String(apiResponse.lang || apiResponse.language || '').trim() || undefined,
     media,
   }
+  if (!hasAnyTweetMetadata(result)) {
+    throw new Error('vxtwitter API 返回了空的推文数据.')
+  }
+  log?.(`vxtwitter 解析结果: text=${result.text ? 'yes' : 'no'}, media=${media.length}`)
+  return result
+}
+
+async function getTweetDataByApiWithFallback(
+  ctx: Context,
+  tweetUrl: string,
+  useOriginal: boolean,
+  primaryProvider: ApiProvider,
+  log?: (message: string, isWarning?: boolean) => void
+): Promise<{ data: TweetData | null, errors: string[] }> {
+  const secondaryProvider = getAlternateApiProvider(primaryProvider)
+  const providers: ApiProvider[] = [primaryProvider, secondaryProvider]
+  const errors: string[] = []
+  let partialData: TweetData | null = null
+
+  for (const [index, provider] of providers.entries()) {
+    const nextProvider = providers[index + 1]
+    try {
+      const data = await getTweetDataByApi(ctx, tweetUrl, useOriginal, provider, log)
+      if (hasTweetContent(data)) {
+        return { data, errors }
+      }
+      partialData = partialData || data
+      if (nextProvider) {
+        log?.(`${provider} API 未返回推文正文或媒体，尝试回退到备用 API: ${nextProvider}`, true)
+      }
+    } catch (error) {
+      const summary = formatErrorSummary(error)
+      errors.push(`${provider}: ${summary}`)
+      if (nextProvider) {
+        log?.(`${provider} API 解析失败 (${summary})，自动回退到备用 API: ${nextProvider}`, true)
+      } else {
+        log?.(`备用 API (${provider}) 解析失败 (${summary}).`, true)
+      }
+    }
+  }
+
+  return { data: partialData, errors }
 }
 
 async function getTweetDataByBrowser(puppeteer: Puppeteer, tweetUrl: string, cookie: string | undefined, useOriginal: boolean, log?: (message: string, isWarning?: boolean) => void): Promise<TweetData> {
@@ -740,8 +828,11 @@ async function getTweetDataByBrowser(puppeteer: Puppeteer, tweetUrl: string, coo
       for (const item of html.match(/https:\/\/video\.twimg\.com\/[^"'< >]+/g) || []) urls.push(item)
 
       const textEl = article.querySelector('[data-testid="tweetText"]')
-      const getFallbackData = () => {
-        const clone = article!.cloneNode(true) as HTMLElement
+      const primaryText = textEl?.textContent?.trim() || ''
+      let fallbackText = ''
+      let fallbackLanguage = ''
+      if (!primaryText) {
+        const clone = article.cloneNode(true) as HTMLElement
         clone.querySelectorAll([
           '[data-testid="User-Name"]',
           '[data-testid="tweetPhoto"]',
@@ -756,18 +847,15 @@ async function getTweetDataByBrowser(puppeteer: Puppeteer, tweetUrl: string, coo
           'source',
         ].join(',')).forEach(node => node.remove())
         const nodes = Array.from(clone.querySelectorAll('div[lang], span[lang], [dir="auto"]'))
-        const text = nodes
+        fallbackText = nodes
           .map(node => node.textContent?.trim() || '')
           .filter(value => value && !/^[@\d\s.,:：]+$/.test(value))
           .join('\n')
           .trim()
-        const language = nodes.map(node => node.getAttribute('lang')?.trim() || '').find(Boolean) || ''
-        return { text, language }
+        fallbackLanguage = nodes.map(node => node.getAttribute('lang')?.trim() || '').find(Boolean) || ''
       }
-      const primaryText = textEl?.textContent?.trim() || ''
-      const fallback = primaryText ? { text: '', language: '' } : getFallbackData()
-      const text = primaryText || fallback.text
-      const language = textEl?.getAttribute('lang')?.trim() || fallback.language
+      const text = primaryText || fallbackText
+      const language = textEl?.getAttribute('lang')?.trim() || fallbackLanguage
       const authorNameEl = article.querySelector('[data-testid="User-Name"] span')
       const authorIdHref = Array.from(article.querySelectorAll('a[href]')).map((item: any) => item.getAttribute('href') || '').find((href: string) => /^\/[^/]+$/.test(href))
       return {
@@ -1087,16 +1175,50 @@ export function apply(ctx: Context, config: Config) {
   async function loadTweetData(tweetUrl: string, useOriginal: boolean, log?: (message: string, isWarning?: boolean) => void): Promise<TweetData> {
     const needApi = config.tweetFetchMode === 'api' || config.mediaFetchMode === 'api'
     const needBrowser = config.tweetFetchMode === 'browser' || config.mediaFetchMode === 'browser'
-    const apiData = needApi ? await getTweetDataByApi(ctx, tweetUrl, useOriginal, config.apiProvider, log) : null
-    const browserData = needBrowser ? await getTweetDataByBrowser(ctx.puppeteer, tweetUrl, config.cookie, useOriginal, log) : null
-    const textSource = config.tweetFetchMode === 'browser' ? browserData : apiData
-    const mediaSource = config.mediaFetchMode === 'browser' ? browserData : apiData
+
+    let apiData: TweetData | null = null
+    let apiErrors: string[] = []
+    if (needApi) {
+      const apiResult = await getTweetDataByApiWithFallback(ctx, tweetUrl, useOriginal, config.apiProvider, log)
+      apiData = apiResult.data
+      apiErrors = apiResult.errors
+    }
+
+    let browserData: TweetData | null = null
+    let browserError: unknown = null
+    const shouldFallbackToBrowser = needApi && !hasTweetContent(apiData)
+    if (needBrowser || shouldFallbackToBrowser) {
+      if (shouldFallbackToBrowser && !needBrowser) {
+        log?.('API 均未能获取有效推文内容，自动回退到浏览器模式抓取。', true)
+      }
+      try {
+        browserData = await getTweetDataByBrowser(ctx.puppeteer, tweetUrl, config.cookie, useOriginal, log)
+      } catch (error) {
+        browserError = error
+        if (needBrowser && !shouldFallbackToBrowser) throw error
+        log?.(`浏览器模式回退失败 (${formatErrorSummary(error)}).`, true)
+      }
+    }
+
+    const hasValidBrowserData = hasAnyTweetMetadata(browserData)
+    if (needApi && !apiData && !hasValidBrowserData) {
+      const details = [...apiErrors]
+      if (browserError) details.push(`browser: ${formatErrorSummary(browserError)}`)
+      else if (shouldFallbackToBrowser || needBrowser) details.push('browser: 未能在页面中提取到推文内容')
+      throw new Error(details.length ? details.join('; ') : '未能从 API 或浏览器获取推文数据.')
+    }
+
+    const resolvedApiData = hasTweetContent(apiData)
+      ? apiData
+      : (hasTweetContent(browserData) ? browserData : (apiData || (hasValidBrowserData ? browserData : null)))
+    const textSource = config.tweetFetchMode === 'browser' ? (hasValidBrowserData ? browserData : resolvedApiData) : resolvedApiData
+    const mediaSource = config.mediaFetchMode === 'browser' ? (hasValidBrowserData ? browserData : resolvedApiData) : resolvedApiData
 
     return {
-      userScreenName: textSource?.userScreenName || apiData?.userScreenName || browserData?.userScreenName,
-      author: textSource?.author || browserData?.author,
+      userScreenName: textSource?.userScreenName || resolvedApiData?.userScreenName || browserData?.userScreenName,
+      author: textSource?.author || resolvedApiData?.author || browserData?.author,
       text: textSource?.text || '',
-      language: textSource?.language,
+      language: textSource?.language || resolvedApiData?.language || browserData?.language,
       media: mediaSource?.media || [],
     }
   }

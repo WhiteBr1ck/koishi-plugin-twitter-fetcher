@@ -67,9 +67,10 @@
 
 ### 4. 获取方式设置
 
-*   **`apiProvider`**: API 来源。默认 `vxtwitter`。
+*   **`apiProvider`**: 首选 API 来源。默认 `vxtwitter`。
     *   **`vxtwitter`**: 兼容性较好，返回结构简单，旧版本默认来源。部分 X 长文/Note Tweet 可能只返回短文本片段。
     *   **`fxtwitter`**: 对长文/Note Tweet 的正文支持通常更完整，也会返回替换后的外链文本。返回结构与 vxtwitter 不同，插件会做兼容转换。
+    *   **自动三级回退**: 当首选 API 请求失败（如 404 NOT_FOUND、超时、错误响应）或未返回正文/媒体时，会自动回退到另一个 API（`fxtwitter` ↔ `vxtwitter`）；若两个公共 API 均失败，会自动回退到浏览器模式（携带已配置的 `auth_token` Cookie 抓取）。
 *   **`tweetFetchMode`**: 推文文本获取方式。默认 `api`。
     *   **`api`**: 使用上方选择的 API 来源，速度快，不依赖浏览器访问 X 页面。
     *   **`browser`**: 使用 Puppeteer 访问 X 页面并读取页面可见文本。若 X 页面已显示 Grok 翻译，通常能读取到翻译后的文本。
@@ -159,6 +160,7 @@
 
 ## 更新日志
 
+*   **v2.1.3**: 为 API 模式新增三级自动回退（首选 API → 备用 API `fxtwitter` ↔ `vxtwitter` → 浏览器模式携带 Cookie 抓取），解决 `fxtwitter` 间歇性返回 `404 NOT_FOUND` 导致推文解析失败的问题；修复浏览器模式 `page.evaluate` 在启用 `keepNames` 编译时可能触发 `__name is not defined` 的错误。
 *   **v2.1.2**: 原文与目标语言相同时自动跳过 Google 翻译和 ChatLuna 翻译，避免重复翻译和额外请求。
 *   **v2.1.1**: 修复部分 ChatLuna 模型返回的换行转义字符和数字型 HTML 实体被原样发送的问题。
 *   **v2.1.0**: 新增话题标签订阅。新增 ChatLuna 翻译服务，可从 ChatLuna 当前加载的模型中选择翻译模型；修复 Google 翻译长文本请求；修复订阅推文因 URL 参数变化重复推送，并隔离不同群的发送失败。
